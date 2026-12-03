@@ -1,0 +1,18 @@
+# Every push to main sends the new JavaScript to testers' phones (the "preview" channel).
+# Builds made with the preview profile download it the next time the app opens.
+# An update only reaches builds with matching native code (runtimeVersion: fingerprint),
+# so after adding a native package, make a new build instead: eas build --profile preview --platform android
+# Skip a push with [eas skip] in the commit message.
+name: Send updates to testers
+
+on:
+  push:
+    branches: ['main']
+
+jobs:
+  update_preview:
+    name: Update preview channel
+    type: update
+    environment: preview
+    params:
+      channel: preview

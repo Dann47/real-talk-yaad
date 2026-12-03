@@ -137,7 +137,7 @@ export default function TermsScreen() {
       points: [
         'What we collect: your email, name, optional handle and parish; your recordings, chat messages, fixes, votes, Feed posts and descriptions; your payout method details above; your purchases and the device type you agreed on.',
         'What we sell: we license your recordings, chats, fixes, descriptions and Feed posts to AI companies and researchers to train and test AI. Your name, email, phone and payout details are never included.',
-        'Your chats and voice messages are sent to our AI and speech-to-text providers to create replies and transcripts.',
+        'Your chats and voice messages are sent to our AI, speech-to-text and text-to-speech providers to create replies, transcripts and the AI\'s spoken voice. They do not keep or train on this data.',
         'Other users hear your recordings and see your fixes and descriptions when they verify them, without your name.',
         'On the Feed and leaderboard, other users see your first name, your posts and the frame or badge you wear. You can hide yourself from the leaderboard in Edit profile.',
         'We keep your data while your account is open, and as long as needed for licences already granted and for our legal records.',

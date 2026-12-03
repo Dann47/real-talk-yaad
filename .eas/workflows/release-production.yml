@@ -1,0 +1,11 @@
+# Sends the current main branch to the public app (the "production" channel).
+# Runs only when you start it: eas workflow:run .eas/workflows/release-production.yml --git-branch main
+name: Release update to production
+
+jobs:
+  update_production:
+    name: Update production channel
+    type: update
+    environment: production
+    params:
+      channel: production

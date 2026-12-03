@@ -188,6 +188,14 @@ export function MessageRow({
               styles.aiTail,
               { backgroundColor: theme.backgroundElement, borderWidth: selected || message.flagged ? 2 : 1, borderColor: highlight },
             ]}>
+            {message.after_correction_id ? (
+              <View style={styles.row}>
+                <Icon name="check" size={13} color={theme.accentText} />
+                <T variant="caption" color="accentText">
+                  Took your fix
+                </T>
+              </View>
+            ) : null}
             <T variant="body">{message.content}</T>
           </View>
           <View style={styles.aiMeta}>

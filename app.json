@@ -3,6 +3,14 @@
     "name": "Real Talk Yaad",
     "slug": "real-talk-yaad",
     "version": "1.0.0",
+    "runtimeVersion": {
+      "policy": "fingerprint"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/c364b8cf-7280-4a1c-88bd-6a946fb5cf32",
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0
+    },
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "realtalkyaad",

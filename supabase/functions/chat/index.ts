@@ -5,15 +5,19 @@
 //   send    — typed message → AI reply
 //   voice   — recorded message in Storage → speech-to-text → AI reply
 //   correct — fix an AI reply, or fix the words speech-to-text heard
+//   follow_up — after a fix on the latest message, the AI owns the mistake and carries on
 //   end     — close a conversation (it no longer shows under "Continue your chat")
 //   record_lines — the unfinished set of lines (to pick up where you left off), or with fresh: true a new set:
 //                  AI-written lines plus hand-checked quality-check lines
+//   speak        — the AI reply as natural speech (Qwen3-TTS), saved once and replayed from storage
+//   tts_lab / tts_preview / tts_choose — admin Voice lab: try candidate voices, pick one for everyone
 //   verify_queue — up to 10 pieces of other people's work to check (corrections and recordings)
 //   verify_vote  — a yes/no vote on one of them; the database settles it once enough voters agree (app_settings)
 //
 // Secrets (npm run secrets:dev):
 //   AI_API_KEY, AI_BASE_URL (e.g. https://api.deepinfra.com/v1/openai), AI_MODEL (e.g. google/gemma-4-31B-it)
 //   STT_URL (optional, default DeepInfra Whisper large v3 turbo), DAILY_MESSAGE_LIMIT (optional, default 100)
+//   ADMIN_EMAILS (comma-separated emails allowed in the Voice lab)
 //   VERIFY_OWN_WORK (optional, "true" lets you verify your own work: for testing alone only, never in production)
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase automatically.
 
@@ -28,7 +32,8 @@ const AI_BASE_URL = (Deno.env.get('AI_BASE_URL') ?? 'https://api.deepinfra.com/v
 const AI_MODEL = Deno.env.get('AI_MODEL') ?? 'google/gemma-4-31B-it';
 const DAILY_LIMIT = Number(Deno.env.get('DAILY_MESSAGE_LIMIT') ?? '100');
 const STT_URL = Deno.env.get('STT_URL') ?? 'https://api.deepinfra.com/v1/inference/openai/whisper-large-v3-turbo';
-const MESSAGE_FIELDS = 'id, role, content, flagged, audio_path, created_at';
+const MESSAGE_FIELDS = 'id, role, content, flagged, audio_path, after_correction_id, created_at';
+const MAX_FOLLOW_UPS = 8; // AI follow-ups after fixes, per chat
 
 // Record lines: lines per set, how many of them are hand-checked quality checks, and a daily cap.
 // The AI writes the rest. If there aren't enough unread check lines, the AI fills the gap.
@@ -270,24 +275,56 @@ async function start(userId: string, body: { topicId?: string; mode?: Mode }) {
 
 type OwnedConversation = { id: string; topic_id: string | null; mode: Mode; ended_at: string | null };
 
-/** Builds the context from recent messages, asks the model and saves its reply. */
-async function replyTo(userId: string, conversation: OwnedConversation) {
-  const { data: history } = await admin
-    .from('messages')
-    .select('role, content')
-    .eq('conversation_id', conversation.id)
-    .order('id', { ascending: false })
-    .limit(HISTORY_LIMIT);
+/**
+ * The recent chat as the model should see it. Fixed AI replies use the fixed wording,
+ * so the AI picks up the speaker's Patois instead of repeating its own mistake.
+ * (Fixed transcripts already replace the message text.) Rejected fixes are ignored.
+ */
+async function chatTurns(conversation: OwnedConversation): Promise<ChatTurn[]> {
+  const [{ data: history }, { data: fixes }] = await Promise.all([
+    admin
+      .from('messages')
+      .select('id, role, content')
+      .eq('conversation_id', conversation.id)
+      .order('id', { ascending: false })
+      .limit(HISTORY_LIMIT),
+    admin
+      .from('corrections')
+      .select('message_id, corrected')
+      .eq('conversation_id', conversation.id)
+      .eq('kind', 'ai_reply')
+      .neq('status', 'rejected'),
+  ]);
+  const fixed = new Map((fixes ?? []).map((f) => [Number(f.message_id), String(f.corrected)]));
   const topic = await loadTopic(conversation.topic_id ?? undefined);
-  const turns: ChatTurn[] = [
+  return [
     { role: 'system', content: systemPrompt(topic, conversation.mode) },
-    ...(history ?? []).reverse().map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })),
+    ...(history ?? []).reverse().map((m) => ({
+      role: m.role as 'user' | 'assistant',
+      content: m.role === 'assistant' ? (fixed.get(Number(m.id)) ?? m.content) : m.content,
+    })),
   ];
+}
+
+/** Asks the model for the next reply and saves it. `note` is extra guidance for this one reply (not saved). */
+async function replyTo(
+  userId: string,
+  conversation: OwnedConversation,
+  extra: { note?: string; afterCorrectionId?: number } = {},
+) {
+  const turns = await chatTurns(conversation);
+  if (extra.note) turns.push({ role: 'user', content: extra.note });
 
   const replyText = await askModel(turns);
   const { data: reply, error: replyError } = await admin
     .from('messages')
-    .insert({ conversation_id: conversation.id, user_id: userId, role: 'assistant', content: replyText })
+    .insert({
+      conversation_id: conversation.id,
+      user_id: userId,
+      role: 'assistant',
+      content: replyText,
+      ...(extra.afterCorrectionId ? { after_correction_id: extra.afterCorrectionId } : {}),
+    })
     .select(MESSAGE_FIELDS)
     .single();
   if (replyError) throw replyError;
@@ -399,7 +436,103 @@ async function correct(userId: string, body: { messageId?: number; text?: string
     .from('messages')
     .update(kind === 'transcript' ? { flagged: true, content: corrected } : { flagged: true })
     .eq('id', message.id);
-  return { correction };
+  const followUp = await canFollowUp(userId, {
+    conversationId: message.conversation_id,
+    messageId: message.id,
+    kind,
+  });
+  return { correction, followUp };
+}
+
+type FixedMessage = { conversationId: string; messageId: number; kind: 'ai_reply' | 'transcript' };
+
+/**
+ * Whether the AI should answer a fix. Only for the latest turn: a fix further up just updates
+ * what the AI remembers, because jumping back mid-chat would be confusing.
+ */
+async function canFollowUp(userId: string, fix: FixedMessage) {
+  const { data: conversation } = await admin
+    .from('conversations')
+    .select('ended_at')
+    .eq('id', fix.conversationId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!conversation || conversation.ended_at) return false;
+
+  // AI reply fix: nothing has been said since. Transcript fix: you haven't spoken again since
+  // (the AI's reply to the misheard words is expected to follow it).
+  let later = admin
+    .from('messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('conversation_id', fix.conversationId)
+    .gt('id', fix.messageId);
+  if (fix.kind === 'transcript') later = later.eq('role', 'user');
+  const { count: after } = await later;
+  if ((after ?? 0) > 0) return false;
+
+  const { count: followUps } = await admin
+    .from('messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('conversation_id', fix.conversationId)
+    .not('after_correction_id', 'is', null);
+  return (followUps ?? 0) < MAX_FOLLOW_UPS;
+}
+
+/** One-off guidance for the AI's follow-up. Sent as a note, never saved as a chat message. */
+function followUpNote(kind: 'ai_reply' | 'transcript', original: string, corrected: string) {
+  const quote = (text: string) => text.replace(/\s+/g, ' ').slice(0, 400);
+  if (kind === 'transcript') {
+    return [
+      '[Note from the app, not from the user: the speech-to-text misheard their last message.',
+      `You thought they said: "${quote(original)}". They actually said: "${quote(corrected)}".`,
+      'Your last reply answered the wrong words.',
+      'Reply in Patois: in a few words, own that you heard them wrong (light and natural, no long apology),',
+      'then answer what they really said and end with one simple question.',
+      'Keep it to one or two sentences. Do not mention the app, speech-to-text or this note.]',
+    ].join(' ');
+  }
+  return [
+    '[Note from the app, not from the user: a Jamaican speaker corrected your last message.',
+    `You wrote: "${quote(original)}". The better way to say it is: "${quote(corrected)}".`,
+    'Reply in Patois: briefly accept the fix the way a friend would (for example "Yuh right"),',
+    'use their wording from now on, then carry the conversation on with one simple question.',
+    'No long apology and do not repeat the whole corrected sentence.',
+    'Keep it to one or two sentences. Do not mention the app or this note.]',
+  ].join(' ');
+}
+
+async function followUp(userId: string, body: { correctionId?: number }) {
+  const { data: fix } = await admin
+    .from('corrections')
+    .select('id, message_id, conversation_id, kind, original, corrected')
+    .eq('id', Number(body.correctionId))
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!fix) throw new HttpError(404, 'That fix was not found.');
+  const kind = fix.kind as 'ai_reply' | 'transcript';
+
+  const { data: existing } = await admin
+    .from('messages')
+    .select(MESSAGE_FIELDS)
+    .eq('after_correction_id', fix.id)
+    .maybeSingle();
+  if (existing) return { reply: existing };
+
+  if (!(await canFollowUp(userId, { conversationId: fix.conversation_id, messageId: Number(fix.message_id), kind }))) {
+    return { reply: null };
+  }
+  const conversation = (await ownConversation(userId, fix.conversation_id)) as OwnedConversation;
+  try {
+    const reply = await replyTo(userId, conversation, {
+      note: followUpNote(kind, String(fix.original), String(fix.corrected)),
+      afterCorrectionId: Number(fix.id),
+    });
+    return { reply };
+  } catch (e) {
+    // Two taps at once: the unique index lets only one follow-up through.
+    if ((e as { code?: string })?.code === '23505') return { reply: null };
+    throw e;
+  }
 }
 
 async function endConversation(userId: string, body: { conversationId?: string }) {
@@ -596,6 +729,180 @@ async function recordLines(userId: string, body: { topicId?: string; fresh?: boo
     .single();
   if (error) throw error;
   return describeSet(userId, created as RecordSet, false);
+}
+
+/* ---------- AI voice (text-to-speech) ---------- */
+
+const DEEPINFRA = 'https://api.deepinfra.com';
+const ADMIN_EMAILS = (Deno.env.get('ADMIN_EMAILS') ?? '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+
+type VoiceChoice = { model: string; voice: string; instruct?: string; label?: string };
+
+/** Voices to try in the Voice lab. "design" voices are described in words; presets are Qwen's own. */
+const CANDIDATES: { key: string; label: string; model: string; voice: string; instruct?: string }[] = [
+  {
+    key: 'kingston-man',
+    label: 'Kingston man, 30s (designed)',
+    model: 'Qwen/Qwen3-TTS-VoiceDesign',
+    voice:
+      'A warm, friendly Jamaican man in his thirties from Kingston, speaking Jamaican Patois with a natural Jamaican accent, relaxed island rhythm and a smile in his voice',
+  },
+  {
+    key: 'kingston-woman',
+    label: 'Kingston woman, late 20s (designed)',
+    model: 'Qwen/Qwen3-TTS-VoiceDesign',
+    voice:
+      'A lively, cheerful Jamaican woman in her late twenties from Kingston, speaking Jamaican Patois with a natural Jamaican accent, bright and warm',
+  },
+  {
+    key: 'country-elder',
+    label: 'Country elder, St. Elizabeth (designed)',
+    model: 'Qwen/Qwen3-TTS-VoiceDesign',
+    voice:
+      'An older Jamaican man from rural St. Elizabeth with a deep, warm voice and a strong Jamaican Patois accent, unhurried and kind',
+  },
+  {
+    key: 'mobay-youth',
+    label: 'Montego Bay youth (designed)',
+    model: 'Qwen/Qwen3-TTS-VoiceDesign',
+    voice: 'A young Jamaican man from Montego Bay, energetic and playful, speaking fast Jamaican Patois with a strong Jamaican accent',
+  },
+  { key: 'preset-ryan', label: 'Ryan (preset)', model: 'Qwen/Qwen3-TTS', voice: 'Ryan', instruct: 'Speak casually and warmly, with a relaxed Caribbean rhythm.' },
+  { key: 'preset-serena', label: 'Serena (preset)', model: 'Qwen/Qwen3-TTS', voice: 'Serena', instruct: 'Speak casually and warmly, with a relaxed Caribbean rhythm.' },
+];
+
+function requireAdmin(user: { email?: string | null }) {
+  if (!ADMIN_EMAILS.includes((user.email ?? '').toLowerCase())) throw new HttpError(403, 'The Voice lab is for admins only.');
+}
+
+/** Calls DeepInfra's text-to-speech and returns the audio bytes. */
+async function synthesize(choice: VoiceChoice, text: string): Promise<{ bytes: Uint8Array; type: string; ext: string }> {
+  if (!AI_API_KEY) throw new HttpError(500, 'The AI voice is not set up yet (missing AI_API_KEY).');
+  const designed = choice.model.endsWith('VoiceDesign');
+  const full: Record<string, unknown> = designed
+    ? { input: text, voice: choice.voice, response_format: 'mp3' }
+    : { input: text, voice: choice.voice, language: 'English', response_format: 'mp3', ...(choice.instruct ? { instruct: choice.instruct } : {}) };
+  const call = (body: Record<string, unknown>) =>
+    fetch(`${DEEPINFRA}/v1/inference/${choice.model}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${AI_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  let response = await call(full);
+  // If a field isn't accepted, try again with just the text and the voice.
+  if (response.status === 422) response = await call({ input: text, voice: choice.voice });
+  if (!response.ok) {
+    console.error('tts failed', response.status, (await response.text()).slice(0, 300));
+    throw new HttpError(502, 'The AI voice is busy right now.');
+  }
+  const result = await response.json();
+  const audio: string = result?.audio ?? '';
+  if (!audio) throw new HttpError(502, 'The AI voice sent back no audio.');
+  const match = audio.match(/^data:([^;]+);base64,(.*)$/s);
+  const said = (match?.[1] ?? String(result?.output_format ?? 'mp3')).toLowerCase();
+  const b64 = match?.[2] ?? audio;
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  // Storage only accepts the standard names: DeepInfra says "audio/mp3", the standard is "audio/mpeg".
+  if (said.includes('wav')) return { bytes, type: 'audio/wav', ext: 'wav' };
+  return { bytes, type: 'audio/mpeg', ext: 'mp3' };
+}
+
+async function currentVoice(): Promise<{ choice: VoiceChoice; key: string } | null> {
+  const { data } = await admin.from('app_settings').select('key, value').in('key', ['tts_voice', 'tts_enabled']);
+  const get = (k: string) => (data ?? []).find((r) => r.key === k)?.value ?? '';
+  if (get('tts_enabled') === 'false') return null;
+  try {
+    const choice = JSON.parse(get('tts_voice') || 'null') as VoiceChoice | null;
+    if (!choice?.model || !choice?.voice) return null;
+    return { choice, key: `${choice.model}:${choice.voice}:${choice.instruct ?? ''}` };
+  } catch {
+    return null;
+  }
+}
+
+/** An AI reply as speech. Made once per message (and voice), then served from storage. */
+async function speak(userId: string, body: { messageId?: number }) {
+  const voice = await currentVoice();
+  if (!voice) return { url: null, reason: 'off' };
+  const { data: message } = await admin
+    .from('messages')
+    .select('id, role, content, tts_path, tts_key')
+    .eq('id', Number(body.messageId))
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!message || message.role !== 'assistant') throw new HttpError(404, 'That reply was not found.');
+
+  let path = message.tts_key === voice.key ? message.tts_path : null;
+  if (!path) {
+    const audio = await synthesize(voice.choice, message.content.slice(0, 600));
+    path = `${userId}/tts/${message.id}-${Date.now()}.${audio.ext}`;
+    const { error } = await admin.storage.from('voice').upload(path, audio.bytes, { contentType: audio.type, upsert: true });
+    if (error) throw error;
+    await admin.from('messages').update({ tts_path: path, tts_key: voice.key }).eq('id', message.id);
+  }
+  const { data: link } = await admin.storage.from('voice').createSignedUrl(path, 60 * 60);
+  return { url: link?.signedUrl ?? null };
+}
+
+async function ttsLab(user: { id: string; email?: string | null }) {
+  requireAdmin(user);
+  const voice = await currentVoice();
+  return {
+    candidates: CANDIDATES.map(({ key, label, model }) => ({ key, label, designed: model.endsWith('VoiceDesign') })),
+    current: voice?.choice.label ?? null,
+  };
+}
+
+async function ttsPreview(user: { id: string; email?: string | null }, body: { key?: string; text?: string }) {
+  requireAdmin(user);
+  const candidate = CANDIDATES.find((c) => c.key === body.key);
+  if (!candidate) throw new HttpError(400, 'Unknown voice.');
+  const text = cleanText(body.text, 'The line').slice(0, 300);
+  const audio = await synthesize(candidate, text);
+  const path = `${user.id}/tts-lab/${candidate.key}-${Date.now()}.${audio.ext}`;
+  const { error } = await admin.storage.from('voice').upload(path, audio.bytes, { contentType: audio.type });
+  if (error) throw error;
+  const { data: link } = await admin.storage.from('voice').createSignedUrl(path, 60 * 60);
+  return { url: link?.signedUrl ?? null, path };
+}
+
+/**
+ * Use a voice for everyone. A preset is saved as-is. A designed voice changes a little on every request,
+ * so the exact clip the admin liked is saved on DeepInfra as a fixed voice (a synthetic voice, not a real person).
+ */
+async function ttsChoose(user: { id: string; email?: string | null }, body: { key?: string; path?: string; off?: boolean }) {
+  requireAdmin(user);
+  if (body.off) {
+    await admin.from('app_settings').update({ value: '' }).eq('key', 'tts_voice');
+    return { current: null };
+  }
+  const candidate = CANDIDATES.find((c) => c.key === body.key);
+  if (!candidate) throw new HttpError(400, 'Unknown voice.');
+  let choice: VoiceChoice;
+  if (candidate.model.endsWith('VoiceDesign')) {
+    if (!body.path || !body.path.startsWith(`${user.id}/tts-lab/`)) throw new HttpError(400, 'Play a sample first, then choose it.');
+    const { data: file, error } = await admin.storage.from('voice').download(body.path);
+    if (error || !file) throw new HttpError(404, 'That sample is gone. Make a new one.');
+    const form = new FormData();
+    form.append('audio', file, body.path.split('/').pop() ?? 'voice.mp3');
+    form.append('name', `Real Talk Yaad: ${candidate.label}`);
+    form.append('description', `Synthetic voice designed for Real Talk Yaad (${candidate.key}).`);
+    const response = await fetch(`${DEEPINFRA}/v1/voices/add`, { method: 'POST', headers: { Authorization: `Bearer ${AI_API_KEY}` }, body: form });
+    if (!response.ok) {
+      console.error('voices/add failed', response.status, (await response.text()).slice(0, 300));
+      throw new HttpError(502, 'Could not save that voice. Try again.');
+    }
+    const saved = await response.json();
+    if (!saved?.voice_id) throw new HttpError(502, 'Could not save that voice. Try again.');
+    choice = { model: 'Qwen/Qwen3-TTS', voice: saved.voice_id, label: candidate.label };
+  } else {
+    choice = { model: candidate.model, voice: candidate.voice, instruct: candidate.instruct, label: candidate.label };
+  }
+  await admin.from('app_settings').update({ value: JSON.stringify(choice) }).eq('key', 'tts_voice');
+  return { current: choice.label };
 }
 
 /* ---------- Verify ---------- */
@@ -842,12 +1149,22 @@ Deno.serve(async (req) => {
         return json(await send(user.id, body));
       case 'voice':
         return json(await voice(user.id, body));
+      case 'follow_up':
+        return json(await followUp(user.id, body));
       case 'correct':
         return json(await correct(user.id, body));
       case 'end':
         return json(await endConversation(user.id, body));
       case 'record_lines':
         return json(await recordLines(user.id, body));
+      case 'speak':
+        return json(await speak(user.id, body));
+      case 'tts_lab':
+        return json(await ttsLab(user));
+      case 'tts_preview':
+        return json(await ttsPreview(user, body));
+      case 'tts_choose':
+        return json(await ttsChoose(user, body));
       case 'verify_queue':
         return json(await verifyQueue(user.id));
       case 'verify_vote':

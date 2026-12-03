@@ -12,6 +12,8 @@ export type ChatMessage = {
   flagged: boolean;
   /** Set on spoken messages: where the recording is stored. */
   audio_path?: string | null;
+  /** Set when the AI wrote this in answer to one of your fixes. */
+  after_correction_id?: number | null;
   created_at: string;
 };
 
@@ -66,8 +68,14 @@ export function sendMessage(conversationId: string, text: string) {
   return call<{ userMessage: ChatMessage; reply: ChatMessage }>({ action: 'send', conversationId, text });
 }
 
+/** Saves a fix. `followUp` is true when the AI should now answer it (fixes on the latest turn). */
 export function correctMessage(messageId: number, text: string) {
-  return call<{ correction: Correction }>({ action: 'correct', messageId, text });
+  return call<{ correction: Correction; followUp?: boolean }>({ action: 'correct', messageId, text });
+}
+
+/** The AI owns its mistake and carries on. Null when it isn't needed any more. */
+export function followUpAfterFix(correctionId: number) {
+  return call<{ reply: ChatMessage | null }>({ action: 'follow_up', correctionId });
 }
 
 /* ---------- Reading saved chats (the app may read its own rows directly) ---------- */
@@ -83,7 +91,7 @@ export async function loadConversation(conversationId: string) {
     supabase.from('conversations').select('id, mode, topics(id, title, guidance)').eq('id', conversationId).maybeSingle(),
     supabase
       .from('messages')
-      .select('id, role, content, flagged, audio_path, created_at')
+      .select('id, role, content, flagged, audio_path, after_correction_id, created_at')
       .eq('conversation_id', conversationId)
       .order('id', { ascending: true }),
     supabase

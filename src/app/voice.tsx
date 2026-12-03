@@ -18,6 +18,7 @@ import { useTheme } from '@/hooks/use-theme';
 import type { ChatMessage } from '@/lib/chat';
 import { perUnitLabel, useRates } from '@/lib/rates';
 import { supabase } from '@/lib/supabase';
+import { aiVoiceUrl } from '@/lib/tts';
 import { useChat } from '@/lib/use-chat';
 import { QUIET_LEVEL, clock, useRecorder } from '@/lib/use-recorder';
 
@@ -58,21 +59,50 @@ export default function VoiceScreen() {
   const [ended, setEnded] = useState<{ topic: string; earned: number; fixes: number } | null>(null);
 
   /* ---------- The AI's voice ---------- */
+  // A natural voice made on the server (Qwen3-TTS). If it's off, busy or slow, the phone's voice reads instead.
+  const aiPlayer = useAudioPlayer();
+  const aiStatus = useAudioPlayerStatus(aiPlayer);
+  const speakToken = useRef(0);
+
+  /** Stops whatever the AI is saying (either voice). */
+  const hush = useCallback(() => {
+    speakToken.current += 1;
+    Speech.stop();
+    if (aiPlayer.playing) aiPlayer.pause();
+    setSpeakingId(null);
+  }, [aiPlayer]);
+
+  const phoneVoice = (message: ChatMessage) =>
+    Speech.speak(message.content, {
+      language: 'en-US',
+      rate: 0.95,
+      onDone: () => setSpeakingId(null),
+      onStopped: () => setSpeakingId(null),
+      onError: () => setSpeakingId(null),
+    });
+
   const speak = useCallback(
-    (message: ChatMessage | null, force = false) => {
+    async (message: ChatMessage | null, force = false) => {
       if (!message || (muted && !force)) return;
-      Speech.stop();
+      hush();
+      const token = ++speakToken.current;
       setSpeakingId(message.id);
-      Speech.speak(message.content, {
-        language: 'en-US',
-        rate: 0.95,
-        onDone: () => setSpeakingId(null),
-        onStopped: () => setSpeakingId(null),
-        onError: () => setSpeakingId(null),
-      });
+      const url = message.id > 0 ? await aiVoiceUrl(message.id) : null;
+      if (token !== speakToken.current) return; // stopped, or another reply started, while we waited
+      if (url) {
+        aiPlayer.replace({ uri: url });
+        aiPlayer.play();
+      } else {
+        phoneVoice(message);
+      }
     },
-    [muted],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [muted, hush, aiPlayer],
   );
+
+  useEffect(() => {
+    if (aiStatus.didJustFinish) setSpeakingId(null);
+  }, [aiStatus.didJustFinish]);
 
   useEffect(() => () => void Speech.stop(), []);
 
@@ -91,7 +121,7 @@ export default function VoiceScreen() {
     const path = message.audio_path;
     if (!path) return;
     if (playingMine === message.id) return stopMine();
-    Speech.stop();
+    hush();
     let url = audioLinks.current.get(path);
     if (!url) {
       const { data, error } = await supabase.storage.from('voice').createSignedUrl(path, 60 * 60);
@@ -125,7 +155,7 @@ export default function VoiceScreen() {
   };
 
   const newTopic = () => {
-    Speech.stop();
+    hush();
     chat.clear();
     setTarget(null);
     stopMine();
@@ -140,7 +170,7 @@ export default function VoiceScreen() {
       chat.setError('Allow microphone access first, then try again.');
       return;
     }
-    Speech.stop();
+    hush();
     chat.setError(null);
     if (!(await mic.start())) chat.setError('The microphone did not start. Please try again.');
   };
@@ -178,7 +208,7 @@ export default function VoiceScreen() {
       setTarget(null);
       return;
     }
-    Speech.stop();
+    hush();
     setTarget(message);
   };
 
@@ -264,7 +294,7 @@ export default function VoiceScreen() {
                   accessibilityRole="button"
                   accessibilityLabel="End this voice chat"
                   onPress={() => {
-                    Speech.stop();
+                    hush();
                     stopMine();
                     setConfirmEnd(true);
                   }}
@@ -308,7 +338,7 @@ export default function VoiceScreen() {
               label={muted ? 'Turn AI voice on' : 'Turn AI voice off'}
               size={52}
               onPress={() => {
-                if (!muted) Speech.stop();
+                if (!muted) hush();
                 setMuted(!muted);
               }}
             />
@@ -452,7 +482,7 @@ export default function VoiceScreen() {
             <PreviousTurn messages={chat.messages} before={target} />
           ) : null
         }
-        onSubmit={(fixed) => (target ? chat.correct(target, fixed) : false)}
+        onSubmit={(fixed) => (target ? chat.correct(target, fixed, (reply) => speak(reply)) : false)}
         onClose={() => {
           stopMine();
           setTarget(null);

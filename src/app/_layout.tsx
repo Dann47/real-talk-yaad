@@ -13,6 +13,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, type ReactNode } from 'react';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
+import { UpdatePrompt } from '@/components/update-prompt';
 import { useTheme } from '@/hooks/use-theme';
 import { AuthProvider, useAuth } from '@/lib/auth';
 import { CosmeticsProvider } from '@/lib/cosmetics';
@@ -88,6 +89,7 @@ function RootNavigator() {
         <Stack.Screen name="new-post" />
         <Stack.Screen name="post/[id]" />
         <Stack.Screen name="leaderboard" />
+        <Stack.Screen name="voice-lab" />
       </Stack.Protected>
 
       <Stack.Protected guard={signedIn}>
@@ -130,6 +132,7 @@ export default function RootLayout() {
           <CosmeticsProvider>
             <AnimatedSplashOverlay />
             <RootNavigator />
+            <UpdatePrompt />
           </CosmeticsProvider>
         </AuthProvider>
       </NavigationTheme>

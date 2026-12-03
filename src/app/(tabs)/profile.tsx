@@ -1,5 +1,5 @@
 import { router, type Href } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import {
@@ -21,6 +21,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { displayName, useAuth } from '@/lib/auth';
 import { levelFor } from '@/lib/earnings';
 import { useMyLook } from '@/lib/cosmetics';
+import { loadLab } from '@/lib/tts';
 import { money } from '@/lib/format';
 import { HIDDEN, useHideAmounts } from '@/lib/hide-amounts';
 import { badgesFor, lastSevenDays, nextTarget, shortMoney, streakDays, useMe, type Activity } from '@/lib/profile';
@@ -78,6 +79,17 @@ function memberSince(iso: string | undefined) {
   return new Intl.DateTimeFormat('en-JM', { month: 'short', year: 'numeric' }).format(new Date(iso));
 }
 
+/** Whether this person can open the Voice lab. Asked once per session; the server decides. */
+let adminCheck: Promise<boolean> | null = null;
+function useIsAdmin() {
+  const [admin, setAdmin] = useState(false);
+  useEffect(() => {
+    adminCheck ??= loadLab().then(() => true, () => false);
+    adminCheck.then(setAdmin);
+  }, []);
+  return admin;
+}
+
 export default function ProfileScreen() {
   const theme = useTheme();
   const { profile, user: account, signOut } = useAuth();
@@ -101,6 +113,7 @@ export default function ProfileScreen() {
   const scope = leaders?.[0]?.scope_label ?? profile?.parish ?? 'Jamaica';
   const target = leaders ? nextTarget(leaders) : null;
   const [showAllActivity, setShowAllActivity] = useState(false);
+  const isAdmin = useIsAdmin();
   const ACTIVITY_SHOWN = 5;
   const editProfile = () => router.push('/edit-profile' as Href);
 
@@ -453,6 +466,7 @@ export default function ProfileScreen() {
             { icon: 'bag' as const, title: 'Store', subtitle: 'Card skins, frames and badges', href: '/store' },
             { icon: 'wallet' as const, title: 'Payout method', subtitle: 'Your bank account or Lynk', href: '/payout-method' },
             { icon: 'info' as const, title: 'Terms and privacy', subtitle: 'How pay, cash-outs and your data work', href: '/terms' },
+            ...(isAdmin ? [{ icon: 'speaker' as const, title: 'Voice lab (admin)', subtitle: "Pick the AI's voice for Voice chat", href: '/voice-lab' }] : []),
           ].map((row, i) => (
             <Pressable
               key={row.title}

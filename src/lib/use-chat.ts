@@ -6,6 +6,7 @@ import { useAuth } from '@/lib/auth';
 import {
   correctMessage,
   endConversation,
+  followUpAfterFix,
   loadConversation,
   sendMessage,
   sendVoiceMessage,
@@ -122,22 +123,46 @@ export function useChat(mode: ChatMode) {
     [conversation, exchange, user],
   );
 
-  const correct = useCallback(async (message: ChatMessage, text: string) => {
-    setError(null);
-    setWaiting(true);
-    try {
-      const { correction } = await correctMessage(message.id, text);
-      const fixed = { ...correction, amount_jmd: Number(correction.amount_jmd) };
-      setCorrections((prev) => ({ ...prev, [message.id]: fixed }));
-      setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, flagged: true } : m)));
+  /**
+   * Saves a fix. When it was on the latest turn, the AI then owns its mistake and carries on:
+   * the fix sheet closes, typing dots show, and the new reply is added (and handed to `onFollowUp`,
+   * so Voice chat can speak it). If that follow-up fails, the fix is still saved and the chat goes on.
+   */
+  const correct = useCallback(
+    async (message: ChatMessage, text: string, onFollowUp?: (reply: ChatMessage) => void) => {
+      setError(null);
+      setWaiting(true);
+      let answer = false;
+      let correctionId = 0;
+      try {
+        const { correction, followUp } = await correctMessage(message.id, text);
+        const fixed = { ...correction, amount_jmd: Number(correction.amount_jmd) };
+        setCorrections((prev) => ({ ...prev, [message.id]: fixed }));
+        setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, flagged: true } : m)));
+        answer = !!followUp;
+        correctionId = correction.id;
+      } catch (e) {
+        setError((e as Error).message);
+        setWaiting(false);
+        return false;
+      }
+      if (!answer) {
+        setWaiting(false);
+        return true;
+      }
+      // Not awaited: the sheet closes now and the reply arrives behind it.
+      followUpAfterFix(correctionId)
+        .then(({ reply }) => {
+          if (!reply) return;
+          setMessages((prev) => (prev.some((m) => m.id === reply.id) ? prev : [...prev, reply]));
+          onFollowUp?.(reply);
+        })
+        .catch((e) => console.warn('Follow-up after fix failed', e))
+        .finally(() => setWaiting(false));
       return true;
-    } catch (e) {
-      setError((e as Error).message);
-      return false;
-    } finally {
-      setWaiting(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
   /** Ends the chat on the server. Returns true when it worked. */
   const end = useCallback(async () => {
