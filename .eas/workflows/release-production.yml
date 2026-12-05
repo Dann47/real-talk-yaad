@@ -1,5 +1,5 @@
-# Sends the current main branch to the public app (the "production" channel).
-# Runs only when you start it: eas workflow:run .eas/workflows/release-production.yml --git-branch main
+# Sends the current real-talk-yaad branch to the public app (the "production" channel).
+# Runs only when you start it: eas workflow:run .eas/workflows/release-production.yml --git-branch real-talk-yaad
 name: Release update to production
 
 jobs:

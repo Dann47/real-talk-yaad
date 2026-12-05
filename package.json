@@ -50,8 +50,8 @@
     "secrets:dev": "node scripts/push-secrets.mjs .env.development",
     "secrets:prod": "node scripts/push-secrets.mjs .env.production",
     "lint": "expo lint",
-    "update:preview": "eas workflow:run .eas/workflows/send-updates.yml --git-branch main",
-    "update:production": "eas workflow:run .eas/workflows/release-production.yml --git-branch main"
+    "update:preview": "eas workflow:run .eas/workflows/send-updates.yml --git-branch real-talk-yaad",
+    "update:production": "eas workflow:run .eas/workflows/release-production.yml --git-branch real-talk-yaad"
   },
   "private": true
 }
